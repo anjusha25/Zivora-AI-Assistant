@@ -13,7 +13,7 @@ React Frontend (Vite)
        |
 Node.js + Express REST API (backend/)
        |
-       +---- MySQL 8.0 CE (Primary Relational Store)
+       +---- MongoDB (Primary Document Store)
        |
        +---- AI Service Layer (backend/src/services/ai/)
                     |
@@ -25,7 +25,7 @@ Key architectural invariants:
 
 - **No direct browser-to-AI calls:** React communicates solely with the Node.js REST API under `/api/`.
 - **Google Gemini only:** The official `@google/genai` Node.js SDK is the sole AI provider integration. OpenAI APIs, SDKs, wrappers, and fallbacks are explicitly prohibited.
-- **MySQL 8.0 CE only:** MySQL 8.0 Community Edition (`>= 8.0.11`) is the sole relational database backend. SQLite and PostgreSQL are never used as fallbacks.
+- **MongoDB only:** MongoDB (via the official `mongodb` Node.js driver) is the sole database backend. No relational or embedded fallback exists.
 
 ---
 
@@ -64,40 +64,44 @@ ZIVORA's backend is a modular **Node.js + Express** ES module application servin
 
 | Module (`backend/`) | Responsibility |
 | :--- | :--- |
-| `src/config/env.js` | Loads `backend/.env`, validates secrets, parses MySQL, JWT, Gemini, CORS, and throttle settings |
-| `src/config/database.js` | `mysql2/promise` connection pool (`utf8mb4`, `STRICT_TRANS_TABLES`, UTC timestamps), health diagnostics, and idempotent schema initialization |
+| `src/config/env.js` | Loads `backend/.env`, validates secrets, parses MongoDB, JWT, Gemini, CORS, and throttle settings |
+| `src/config/database.js` | Official `mongodb` `MongoClient` connection manager, URI credential redaction, idempotent index initialization, and health diagnostics |
 | `src/middleware/` | `corsConfig.js`, `rateLimiter.js` (`anon`, `user`, `auth`, `aiChat`), `auth.js` (Bearer JWT verification), and `errorHandler.js` (consistent `{error, code, ...}` JSON errors) |
-| `src/utils/` | `password.js` (native `node:crypto` Django PBKDF2-SHA256/SHA1 verification & hashing + password strength validation), `uuid.js` (RFC 4122 <-> MySQL `CHAR(32)`), `validation.js` |
-| `src/services/jwtService.js` | HS256 JWT issuance/verification matching SimpleJWT claims (`token_type`, `user_id`, `jti`), refresh-token rotation, and MySQL `token_blacklist_*` revocation |
-| `src/services/accountService.js` | `auth_user` registration, credential verification, `last_login` tracking, and profile retrieval/updates |
-| `src/services/conversationService.js` | Owner-scoped `conversations_conversation` & `conversations_message` CRUD, InnoDB `SELECT ... FOR UPDATE` monotonic `sequence` assignment, DRF-compatible pagination, and multi-turn Gemini persistence |
+| `src/utils/` | `password.js` (native `node:crypto` PBKDF2-SHA256/SHA1 verification & hashing + password strength validation), `uuid.js` (canonical RFC 4122 UUID generation & normalization), `validation.js` |
+| `src/services/jwtService.js` | HS256 JWT issuance/verification (`token_type`, `user_id`, `jti`), atomic refresh-token rotation, and MongoDB `blacklisted_tokens` enforcement |
+| `src/services/accountService.js` | MongoDB `users` & `counters` registration, credential verification, `last_login` tracking, and profile retrieval/updates |
+| `src/services/conversationService.js` | Owner-scoped `conversations` & `messages` CRUD, atomic `$inc` `message_seq` chronological ordering, cascade deletes, pagination, and multi-turn Gemini persistence |
 | `src/services/ai/` | Modular provider layer (`base.js`, `exceptions.js`, `geminiProvider.js`, `factory.js`, `chatService.js`) encapsulating the official `@google/genai` SDK |
 | `src/controllers/`, `src/routes/` | Express HTTP controllers and `/api/` route wiring (`health`, `accounts`, `conversations`, `ai`) |
-| `scripts/` | `checkDb.js` (`npm run check:db`) and `initSchema.js` (`npm run db:init`) |
-| `tests/` | Automated unit and HTTP route tests using `node:test` (`npm test`) |
+| `scripts/` | `checkDb.js` (`npm run check:db`), `initDb.js` (`npm run db:init`), and historical `migrateMysqlToMongo.js` (`npm run migrate:mysql`) |
+| `tests/` | Automated unit, migration, and HTTP contract tests using `node:test` (`npm test`) |
 
 ---
 
-## 4. MySQL 8.0 CE Integration
+## 4. MongoDB Integration
 
-- Uses the pure-JavaScript `mysql2/promise` driver (`charset: 'utf8mb4'`, `timezone: 'Z'`) with a connection event hook that enforces `SET SESSION sql_mode='STRICT_TRANS_TABLES'` on every pooled connection.
-- Zero native `.node` binaries are required, maintaining full compatibility with Windows Application Control.
-- Preserves the exact MySQL 8.0 schema and existing data created by the original Django backend (`auth_user`, `token_blacklist_outstandingtoken`, `token_blacklist_blacklistedtoken`, `conversations_conversation`, `conversations_message`).
-- Database connectivity is verified via `GET /api/health/` and `npm --prefix backend run check:db`.
-- All connection parameters are loaded exclusively from environment variables (`DATABASE_NAME`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_CONNECTION_LIMIT`).
-- No silent fallback to SQLite or PostgreSQL exists anywhere in the codebase.
+- Uses the official pure-JavaScript `mongodb` Node.js driver (`mongodb@^7.10.1`), requiring zero unsigned native `.node` addons under Windows Application Control.
+- Connection configuration is loaded exclusively from environment variables (`MONGODB_URI`, `MONGODB_DB_NAME`, `MONGODB_MAX_POOL_SIZE`, `MONGODB_SERVER_SELECTION_TIMEOUT_MS`), and URIs are redacted (`***:***@`) before logging.
+- Collections and indexes (created idempotently via `npm --prefix backend run db:init` and on server boot):
+  - **`counters`:** `{ _id: 'users', seq }` for atomic auto-incrementing integer user IDs compatible with existing JWT `user_id` claims.
+  - **`users`:** unique indexes on `id`, `username`, and `email_lower`.
+  - **`outstanding_tokens`:** unique index on `jti`, index on `user_id`, and TTL index (`expireAfterSeconds: 0`) on `expires_at`.
+  - **`blacklisted_tokens`:** unique index on `jti` (enforcing atomic single-use refresh rotation without requiring replica-set multi-document transactions) and TTL index (`expireAfterSeconds: 0`) on `expires_at`.
+  - **`conversations`:** `_id` / `id` canonical RFC 4122 UUID, `user_id`, `title`, `message_seq`, `created_at`, `updated_at`, indexed on `{ user_id: 1, updated_at: -1, created_at: -1 }` and `{ user_id: 1, created_at: -1 }`.
+  - **`messages`:** `_id` / `id` canonical RFC 4122 UUID, `conversation_id`, `sequence`, `role`, `content`, `provider`, `model_name`, `created_at`, indexed on `{ conversation_id: 1, created_at: 1, sequence: 1, id: 1 }` and unique `{ conversation_id: 1, sequence: 1 }`.
+- Database connectivity is verified via `GET /api/health/` (`ping` + best-effort `buildInfo`) and `npm --prefix backend run check:db`.
 
 ---
 
 ## 5. Authentication Architecture
 
-- Uses HS256 JWTs (`jsonwebtoken`) with SimpleJWT-compatible payload claims (`token_type`, `user_id`, `jti`, `iat`, `exp`) backed by MySQL `auth_user`, `token_blacklist_outstandingtoken`, and `token_blacklist_blacklistedtoken`.
-- Password verification supports existing Django `pbkdf2_sha256` and `pbkdf2_sha1` hashes via constant-time `node:crypto.timingSafeEqual`, and hashes new accounts in `pbkdf2_sha256` format (`600000` iterations).
+- Uses HS256 JWTs (`jsonwebtoken`) with payload claims (`token_type`, `user_id`, `jti`, `iat`, `exp`) backed by MongoDB `users`, `outstanding_tokens`, and `blacklisted_tokens`.
+- Password verification supports `pbkdf2_sha256` and `pbkdf2_sha1` hashes via constant-time `node:crypto.timingSafeEqual`, and hashes new accounts in `pbkdf2_sha256` format (`600000` iterations).
 - Token flow:
   1. User signs in via `POST /api/accounts/login/` (or `/api/accounts/token/`) and receives short-lived `access` (30 min default), rotating `refresh` (7 day default), and `user` profile.
   2. Frontend sends `Authorization: Bearer <access_token>` on protected routes.
-  3. `POST /api/accounts/token/refresh/` verifies the refresh token is active and not blacklisted, blacklists the old refresh token in MySQL, and issues a rotated `access` + `refresh` pair.
-  4. `POST /api/accounts/logout/` blacklists the refresh token in MySQL.
+  3. `POST /api/accounts/token/refresh/` verifies the refresh token, atomically claims its `jti` in `blacklisted_tokens` (rejecting replays with `401`), and issues a rotated `access` + `refresh` pair.
+  4. `POST /api/accounts/logout/` inserts the refresh token's `jti` into `blacklisted_tokens`.
 - Every conversation and message query is strictly scoped to `req.user.id`, returning `404` for resources owned by another user to prevent IDOR enumeration.
 
 ---
@@ -107,19 +111,14 @@ ZIVORA's backend is a modular **Node.js + Express** ES module application servin
 - **Provider:** Google Gemini API via the official `@google/genai` Node.js SDK. Gemini is the sole implemented provider.
 - **Key Management:** Obtained from Google AI Studio and loaded from `GEMINI_API_KEY` in `backend/.env` (never exposed to React, logs, exceptions, or Git).
 - **Environment-Driven Runtime Config:** `AI_PROVIDER` (`gemini`), `GEMINI_MODEL` (default `gemini-3.5-flash-lite`), `GEMINI_TIMEOUT_SECONDS` (default `30`), `GEMINI_MAX_RETRIES` (default `2`, bounded `0–5`), and `GEMINI_RETRY_BACKOFF_SECONDS` (default `1.0`).
-- **Modular Service Layer (`backend/src/services/ai/`):**
-  - `base.js` — `BaseAIProvider` interface contract.
-  - `geminiProvider.js` — `GeminiProvider` translating multi-turn history (`user` -> `user`, `assistant` -> `model`, `system` -> `systemInstruction`), enforcing request timeouts + `Promise.race` guards, bounded exponential backoff retries on transient errors (`429`, timeouts, `5xx`), immediate failure on invalid keys (`400`/`401`/`403`), and redacted logging.
-  - `factory.js` — Provider registry (`getAIProvider()`, currently registering only `"gemini"`).
-  - `chatService.js` — `AIService` application facade validating prompt/history inputs.
-  - `exceptions.js` — Typed safe exceptions (`AIConfigurationError`, `AIAuthenticationError`, `AIRateLimitError`, `AITimeoutError`, `AIResponseError`).
+- **Modular Service Layer (`backend/src/services/ai/`):** `BaseAIProvider`, `GeminiProvider`, `factory.js`, `AIService`, and safe typed exceptions.
 
 ---
 
 ## 7. API Communication (`/api/`)
 
 - **Public & Auth Endpoints:**
-  - `GET /api/health/` — MySQL connectivity and timezone (`Asia/Kolkata`) readiness check (`200` / `503`).
+  - `GET /api/health/` — MongoDB connectivity and timezone (`Asia/Kolkata`) readiness check (`200` / `503`).
   - `POST /api/accounts/register/` (`auth` rate limit) — User registration (`201`, `{ user }`).
   - `POST /api/accounts/login/` & `POST /api/accounts/token/` (`auth` rate limit) — Login (`200`, `{ access, refresh, user }`).
   - `POST /api/accounts/token/refresh/` (`auth` rate limit) — Refresh rotation (`200`, `{ access, refresh }`).
@@ -138,20 +137,11 @@ ZIVORA's backend is a modular **Node.js + Express** ES module application servin
 
 ---
 
-## 8. Conversation Persistence
+## 8. Security Principles
 
-Relational storage in MySQL 8.0 CE (InnoDB with `utf8mb4_unicode_ci`):
-
-- **`conversations_conversation`:** `id` (`CHAR(32)` UUID PK), `user_id` FK (`CASCADE`) to `auth_user.id`, `title` (`VARCHAR(255)`), `created_at` (`DATETIME(6)`), `updated_at` (`DATETIME(6)`), ordered by `updated_at DESC, created_at DESC`.
-- **`conversations_message`:** `id` (`CHAR(32)` UUID PK), `conversation_id` FK (`CASCADE`), `role` (`user`/`assistant`/`system`), `content` (`LONGTEXT`), `provider`, `model_name`, `sequence` (`INT UNSIGNED`, monotonically assigned per conversation under InnoDB row lock), `created_at` (`DATETIME(6)`), ordered by `created_at ASC, sequence ASC, id ASC`.
-
----
-
-## 9. Security Principles
-
-1. **Zero Hardcoded Secrets:** `JWT_SECRET`, database credentials, and `GEMINI_API_KEY` are loaded exclusively from environment variables; missing `JWT_SECRET` (and `DJANGO_SECRET_KEY`) fails fast at startup.
+1. **Zero Hardcoded Secrets:** `JWT_SECRET`, `MONGODB_URI`, and `GEMINI_API_KEY` are loaded exclusively from environment variables; missing `JWT_SECRET` fails fast at startup and MongoDB URIs are redacted in all logs.
 2. **Backend-Only AI Credentials:** `GEMINI_API_KEY` never appears in `frontend/`, `VITE_*` variables, client bundles, or API responses.
 3. **Strict Git Hygiene:** `.gitignore` rules exclude `.env`, `.env.*` (except `.env.example`), `node_modules`, build artifacts, database dumps, and key/credential files.
 4. **Deny-by-Default Ownership Isolation:** Protected endpoints require Bearer JWT auth and filter queries by `user_id`, returning `404` on foreign IDs.
 5. **Input Validation, Rate Limiting, Security Headers & Output Safety:** Validates payloads, enforces scoped rate limits + `helmet()` headers, and returns safe JSON error envelopes without leaking prompts, tokens, or stack traces.
-6. **Pure-JS Minimal Dependencies:** Zero unsigned native binaries, zero OpenAI/PostgreSQL/SQLite packages, and `0` npm audit vulnerabilities.
+6. **Pure-JS Minimal Dependencies:** Zero unsigned native binaries, zero OpenAI dependencies, and `0` npm audit vulnerabilities.

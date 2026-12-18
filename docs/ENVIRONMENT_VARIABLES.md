@@ -13,23 +13,21 @@ Template: [backend/.env.example](../backend/.env.example)
 | `PORT` | No | `8000` | HTTP server port (`8000` matches Vite's `/api` proxy) |
 | `HOST` | No | `127.0.0.1` | Bind host |
 | `TIME_ZONE` | No | `Asia/Kolkata` | Reported application timezone |
-| `JWT_SECRET` | **Yes** | *(falls back to `DJANGO_SECRET_KEY`)* | HS256 JWT signing secret (reusing a legacy `DJANGO_SECRET_KEY` preserves active tokens) |
+| `JWT_SECRET` | **Yes** | *(falls back to legacy `DJANGO_SECRET_KEY`)* | HS256 JWT signing secret |
 
-### MySQL 8.0 Community Edition Database
+### MongoDB Database
 | Variable | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `DATABASE_NAME` | **Yes** | `""` | MySQL 8.0 CE database name (e.g., `zivora_db`) |
-| `DATABASE_USER` | **Yes** | `""` | Dedicated MySQL user with least-privilege access to `zivora_db` |
-| `DATABASE_PASSWORD` | **Yes** | `""` | MySQL user password (private; never commit or log) |
-| `DATABASE_HOST` | Yes | `localhost` | MySQL host (`localhost` or production DB host) |
-| `DATABASE_PORT` | Yes | `3306` | MySQL TCP port |
-| `DATABASE_CONNECTION_LIMIT` | No | `10` | `mysql2` connection pool size |
+| `MONGODB_URI` | **Yes** | `""` | MongoDB connection string (e.g., `mongodb://127.0.0.1:27017` or `mongodb+srv://...`; never commit credentials) |
+| `MONGODB_DB_NAME` | No | `zivora_db` | Target MongoDB database name |
+| `MONGODB_MAX_POOL_SIZE` | No | `10` | Maximum `MongoClient` connection pool size (`1–100`) |
+| `MONGODB_SERVER_SELECTION_TIMEOUT_MS` | No | `5000` | Fail-fast server selection & connect timeout in ms (`500–60000`) |
 
 ### JWT Authentication & API Rate Limits
 | Variable | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `JWT_ACCESS_TOKEN_LIFETIME_MINUTES` | No | `30` | Access token lifetime in minutes |
-| `JWT_REFRESH_TOKEN_LIFETIME_DAYS` | No | `7` | Refresh token lifetime in days (rotation & MySQL blacklisting enabled) |
+| `JWT_REFRESH_TOKEN_LIFETIME_DAYS` | No | `7` | Refresh token lifetime in days (rotation & MongoDB blacklisting enabled) |
 | `API_THROTTLE_ANON` | No | `30/minute` | Default unauthenticated rate limit |
 | `API_THROTTLE_USER` | No | `120/minute` | Default authenticated user rate limit |
 | `API_THROTTLE_AUTH` | No | `10/minute` | Strict rate limit for register, login, and token endpoints |
@@ -60,4 +58,4 @@ Template: [frontend/.env.example](../frontend/.env.example)
 | :--- | :--- | :--- | :--- |
 | `VITE_API_BASE_URL` | No | `/api` | Base URL for the ZIVORA REST API (e.g., `http://localhost:8000/api` or `/api` via Vite proxy / reverse proxy) |
 
-> **Security Rule:** Every `VITE_*` variable is embedded into client-side JavaScript bundles. **Never** place `GEMINI_API_KEY`, `DATABASE_PASSWORD`, or `JWT_SECRET` in `frontend/.env`.
+> **Security Rule:** Every `VITE_*` variable is embedded into client-side JavaScript bundles. **Never** place `GEMINI_API_KEY`, `MONGODB_URI`, or `JWT_SECRET` in `frontend/.env`.

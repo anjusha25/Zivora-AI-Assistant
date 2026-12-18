@@ -24,9 +24,9 @@ Copy-Item .env.example .env
 
 | Variable | Description | Example |
 | :--- | :--- | :--- |
-| `VITE_API_BASE_URL` | Base URL for the Django REST Framework API | `http://localhost:8000/api` |
+| `VITE_API_BASE_URL` | Base URL for the ZIVORA Node.js REST API | `http://localhost:8000/api` |
 
-> **Security Note:** Never place `GEMINI_API_KEY`, database credentials, or backend secrets in `frontend/.env`. All `VITE_*` variables are embedded into client-side bundles.
+> **Security Note:** Never place `GEMINI_API_KEY`, `MONGODB_URI`, or `JWT_SECRET` in `frontend/.env`. All `VITE_*` variables are embedded into client-side bundles.
 
 ## 3. Available Scripts
 
@@ -46,11 +46,11 @@ npm run preview
 
 ## 4. API Communication & Local Dev Proxy
 
-All frontend requests flow through `frontend/src/services/apiClient.js` (`authService.js` and `chatService.js`) to the Django REST Framework API:
+All frontend requests flow through `frontend/src/services/apiClient.js` (`authService.js` and `chatService.js`) to the Node.js REST API:
 
 - `frontend/vite.config.js` proxies `/api/*` requests to `http://127.0.0.1:8000` during local development (or set `VITE_API_BASE_URL` in `frontend/.env`).
 - JWT tokens are managed in `frontend/src/services/tokenStorage.js` (memory + `sessionStorage`) with automatic single-flight token refresh on `401` responses.
-- React never calls Google Gemini or MySQL directly. See [docs/ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md).
+- React never calls Google Gemini or MongoDB directly. See [docs/ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md).
 
 ## 5. Rollup WebAssembly Override (Windows Application Control Compatibility)
 
