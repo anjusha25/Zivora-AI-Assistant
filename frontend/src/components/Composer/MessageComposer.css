@@ -1,0 +1,115 @@
+.composer-region {
+  padding: 12px 20px 18px;
+  background: linear-gradient(
+    to top,
+    var(--bg-app) 75%,
+    transparent 100%
+  );
+  flex-shrink: 0;
+}
+
+.composer-form {
+  max-width: var(--chat-max-width);
+  margin: 0 auto;
+  padding: 10px 10px 10px 16px;
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-composer);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.composer-form:focus-within {
+  border-color: var(--border-accent);
+  box-shadow: var(--shadow-composer), var(--accent-glow);
+}
+
+.composer-input {
+  flex: 1;
+  min-height: 26px;
+  max-height: 180px;
+  padding: 6px 0;
+  border: none;
+  background: transparent;
+  resize: none;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.composer-input::placeholder {
+  color: var(--text-muted);
+}
+
+.composer-input:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+.composer-input:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.composer-send-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-md);
+  border: none;
+  background: var(--accent-gradient);
+  color: var(--text-on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform var(--transition-fast), opacity var(--transition-fast),
+    filter var(--transition-fast);
+}
+
+.composer-send-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.composer-send-btn:disabled {
+  background: var(--bg-surface-active);
+  color: var(--text-muted);
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+.composer-hint {
+  max-width: var(--chat-max-width);
+  margin: 8px auto 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.composer-hint kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 767px) {
+  .composer-region {
+    padding: 10px 12px 14px;
+  }
+
+  .composer-form {
+    padding: 8px 8px 8px 14px;
+    border-radius: var(--radius-lg);
+  }
+
+  .composer-hint {
+    font-size: 11px;
+  }
+}
