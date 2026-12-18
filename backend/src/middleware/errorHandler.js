@@ -1,6 +1,6 @@
 /**
- * Consistent, safe JSON error middleware matching ZIVORA's DRF exception handler.
- * Never exposes stack traces, SQL queries, passwords, prompts, or API keys.
+ * Consistent, safe JSON error middleware matching ZIVORA's REST error contract.
+ * Never exposes stack traces, database queries, passwords, prompts, or API keys.
  */
 
 import { AIProviderError } from '../services/ai/exceptions.js';
@@ -43,6 +43,26 @@ export function errorHandlerMiddleware(err, req, res, _next) {
       payload.retry_after = err.retryAfter;
     }
     res.status(err.status).json(payload);
+    return;
+  }
+
+  // Map MongoDB connectivity / configuration failures to a clear 503 response.
+  const errName = err?.name || '';
+  if (
+    errName === 'MongoServerSelectionError' ||
+    errName === 'MongoNetworkError' ||
+    errName === 'MongoNetworkTimeoutError' ||
+    errName === 'MongoTopologyClosedError' ||
+    errName === 'MongoNotConnectedError' ||
+    (errName === 'Error' && String(err?.message || '').includes('MONGODB_URI is not configured'))
+  ) {
+    console.error(
+      `[zivora] Database unavailable on ${req.method} ${req.path} (type=${errName || 'Error'})`
+    );
+    res.status(503).json({
+      error: 'Database service is temporarily unavailable. Please try again shortly.',
+      code: 'database_unavailable',
+    });
     return;
   }
 

@@ -398,4 +398,37 @@ describe('ZIVORA Node.js + MongoDB REST API Contract Compatibility', () => {
       await new Promise((resolve) => limitedServer.close(resolve));
     }
   });
+
+  it('returns 503 database_unavailable instead of 500 when MongoDB is unreachable', async () => {
+    const downDb = {
+      async getDb() {
+        const err = new Error('Server selection timed out');
+        err.name = 'MongoServerSelectionError';
+        throw err;
+      },
+      async getCollection() {
+        const err = new Error('Server selection timed out');
+        err.name = 'MongoServerSelectionError';
+        throw err;
+      },
+      async close() {},
+    };
+    const { app } = createApp({ config: buildTestConfig(), database: downDb });
+    const downServer = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const url = `http://127.0.0.1:${downServer.address().port}/api/accounts/login/`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'StrongPassword#2026!' }),
+      });
+      const body = await res.json();
+      assert.equal(res.status, 503);
+      assert.equal(body.code, 'database_unavailable');
+    } finally {
+      await new Promise((resolve) => downServer.close(resolve));
+    }
+  });
 });
