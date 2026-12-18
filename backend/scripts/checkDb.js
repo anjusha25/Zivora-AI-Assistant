@@ -1,33 +1,39 @@
 /**
- * CLI database connectivity & configuration check (Node.js equivalent of `manage.py check_db`).
+ * CLI MongoDB connectivity & diagnostics check (`npm run check:db`).
+ * Never logs credentials from MONGODB_URI.
  */
 
-import { checkDatabaseDiagnostics, createDatabasePool } from '../src/config/database.js';
+import {
+  checkDatabaseDiagnostics,
+  createMongoDatabase,
+} from '../src/config/database.js';
 import { loadConfig } from '../src/config/env.js';
 
 async function main() {
   const config = loadConfig();
-  if (!config.database.name || !config.database.user) {
+  if (!config.database.uri || config.database.uri.includes('replace-with-')) {
     console.error(
-      'ERROR: DATABASE_NAME and DATABASE_USER must be configured in backend/.env.'
+      'ERROR: MONGODB_URI must be configured in backend/.env (or your environment).'
     );
     process.exit(1);
   }
 
-  const pool = createDatabasePool(config.database);
+  const database = createMongoDatabase(config.database);
   try {
-    const info = await checkDatabaseDiagnostics(pool);
+    const info = await checkDatabaseDiagnostics(database);
     console.log(
-      `MySQL connection OK | version=${info.version} | database=${info.db_name} | charset=${info.charset} | timezone=${config.timeZone}`
+      `MongoDB connection OK | version=${info.version} | database=${info.db_name} | collections=${info.collections.length} | timezone=${config.timeZone}`
     );
-    console.log(`sql_mode=${info.sql_mode}`);
+    if (info.collections.length > 0) {
+      console.log(`collections=${info.collections.join(', ')}`);
+    }
   } catch (err) {
     console.error(
-      `ERROR: Unable to connect to MySQL at ${config.database.host}:${config.database.port} for database '${config.database.name}': ${err.message}`
+      `ERROR: Unable to connect to MongoDB (${database.redactedUri}) for database '${config.database.dbName}': ${err.message}`
     );
     process.exit(1);
   } finally {
-    await pool.end();
+    await database.close();
   }
 }
 

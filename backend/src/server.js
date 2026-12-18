@@ -5,11 +5,28 @@
  * (`/api` proxy in frontend/vite.config.js) connects seamlessly.
  */
 
+import { ensureIndexes } from './config/database.js';
 import { loadConfig } from './config/env.js';
 import { createApp } from './app.js';
 
 const config = loadConfig();
-const { app, pool } = createApp({ config });
+const { app, database } = createApp({ config });
+
+// Attempt eager MongoDB connection & idempotent index setup on boot; if MongoDB
+// is temporarily unavailable, the server still starts and /api/health/ reports 503.
+database
+  .connect()
+  .then((db) => ensureIndexes(db))
+  .then(() => {
+    console.log(
+      `[zivora-node] Connected to MongoDB database '${database.dbName}' (${database.redactedUri}) and verified indexes.`
+    );
+  })
+  .catch((err) => {
+    console.warn(
+      `[zivora-node] MongoDB unavailable at startup (${database.redactedUri}): ${err.message}`
+    );
+  });
 
 const server = app.listen(config.port, config.host, () => {
   console.log(
@@ -18,10 +35,10 @@ const server = app.listen(config.port, config.host, () => {
 });
 
 async function shutdown(signal) {
-  console.log(`[zivora-node] Received ${signal}; closing server and MySQL pool...`);
+  console.log(`[zivora-node] Received ${signal}; closing server and MongoDB client...`);
   server.close(async () => {
     try {
-      await pool.end();
+      await database.close();
     } finally {
       process.exit(0);
     }

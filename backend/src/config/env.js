@@ -105,12 +105,13 @@ export function loadConfig() {
       refreshLifetimeDays: getIntEnv('JWT_REFRESH_TOKEN_LIFETIME_DAYS', 7, { min: 1 }),
     },
     database: {
-      name: (process.env.DATABASE_NAME || '').trim(),
-      user: (process.env.DATABASE_USER || '').trim(),
-      password: process.env.DATABASE_PASSWORD || '',
-      host: (process.env.DATABASE_HOST || 'localhost').trim() || 'localhost',
-      port: getIntEnv('DATABASE_PORT', 3306, { min: 1, max: 65535 }),
-      connectionLimit: getIntEnv('DATABASE_CONNECTION_LIMIT', 10, { min: 1, max: 100 }),
+      uri: (process.env.MONGODB_URI || '').trim(),
+      dbName: (process.env.MONGODB_DB_NAME || 'zivora_db').trim() || 'zivora_db',
+      maxPoolSize: getIntEnv('MONGODB_MAX_POOL_SIZE', 10, { min: 1, max: 100 }),
+      serverSelectionTimeoutMs: getIntEnv('MONGODB_SERVER_SELECTION_TIMEOUT_MS', 5000, {
+        min: 500,
+        max: 60_000,
+      }),
     },
     ai: {
       provider: (process.env.AI_PROVIDER || 'gemini').trim().toLowerCase() || 'gemini',

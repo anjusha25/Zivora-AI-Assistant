@@ -1,16 +1,17 @@
 /**
- * Persistent Conversation & Message service operating directly against
- * Django-compatible MySQL 8.0 tables (`conversations_conversation` and
- * `conversations_message`).
+ * Persistent Conversation & Message service backed by MongoDB
+ * (`conversations` and `messages` collections).
  *
  * Guarantees:
- * - Strict user ownership isolation (`user_id = ?`, returning 404 on foreign IDs)
+ * - Strict user ownership isolation (`user_id`, returning 404 on foreign or invalid IDs)
  * - Deterministic chronological message ordering (`created_at ASC, sequence ASC, id ASC`)
- * - Atomic monotonic per-conversation `sequence` assignment using InnoDB row locking
- * - Canonical hyphenated UUID API responses <-> MySQL CHAR(32) storage
+ * - Atomic monotonic per-conversation `sequence` assignment via MongoDB `$inc`
+ * - Canonical RFC 4122 hyphenated UUIDs in storage and API responses
+ * - Cascade deletion of all messages when deleting a conversation
  */
 
-import { generateUuid, toApiUuid, toDbUuid } from '../utils/uuid.js';
+import { COLLECTIONS } from '../config/database.js';
+import { generateUuid, normalizeUuid, toApiUuid } from '../utils/uuid.js';
 import {
   formatIsoTimestamp,
   notFoundError,
@@ -34,86 +35,101 @@ export function deriveTitleFromText(text, maxLength = 60) {
   return `${normalized.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
-export function serializeMessage(row) {
+export function serializeMessage(doc) {
   return {
-    id: toApiUuid(row.id),
-    conversation_id: toApiUuid(row.conversation_id),
-    role: row.role,
-    content: row.content,
-    provider: row.provider || '',
-    model_name: row.model_name || '',
-    created_at: formatIsoTimestamp(row.created_at),
+    id: toApiUuid(doc.id || doc._id),
+    conversation_id: toApiUuid(doc.conversation_id),
+    role: doc.role,
+    content: doc.content,
+    provider: doc.provider || '',
+    model_name: doc.model_name || '',
+    created_at: formatIsoTimestamp(doc.created_at),
   };
 }
 
-export function serializeConversationSummary(row) {
+export function serializeConversationSummary(doc, messageCount = 0) {
   return {
-    id: toApiUuid(row.id),
-    title: row.title,
-    message_count: Number(row.message_count || 0),
-    created_at: formatIsoTimestamp(row.created_at),
-    updated_at: formatIsoTimestamp(row.updated_at),
+    id: toApiUuid(doc.id || doc._id),
+    title: doc.title,
+    message_count: Number(messageCount || 0),
+    created_at: formatIsoTimestamp(doc.created_at),
+    updated_at: formatIsoTimestamp(doc.updated_at),
   };
 }
 
-export function serializeConversationBasic(row) {
+export function serializeConversationBasic(doc) {
   return {
-    id: toApiUuid(row.id),
-    title: row.title,
-    created_at: formatIsoTimestamp(row.created_at),
-    updated_at: formatIsoTimestamp(row.updated_at),
+    id: toApiUuid(doc.id || doc._id),
+    title: doc.title,
+    created_at: formatIsoTimestamp(doc.created_at),
+    updated_at: formatIsoTimestamp(doc.updated_at),
   };
 }
 
-export function createConversationService({ pool, aiService }) {
-  async function getOwnedConversationRowOr404(userId, conversationId, conn = pool) {
-    const dbId = toDbUuid(conversationId);
-    if (!dbId) {
+export function createConversationService({ database, aiService }) {
+  async function getOwnedConversationOr404(userId, conversationId) {
+    const normalizedId = normalizeUuid(conversationId);
+    if (!normalizedId) {
       throw notFoundError();
     }
-    const [rows] = await conn.query(
-      `SELECT id, user_id, title, created_at, updated_at
-         FROM conversations_conversation
-        WHERE id = ? AND user_id = ?
-        LIMIT 1`,
-      [dbId, userId]
-    );
-    if (rows.length === 0) {
+    const conversations = await database.getCollection(COLLECTIONS.conversations);
+    const conv = await conversations.findOne({
+      _id: normalizedId,
+      user_id: Number(userId),
+    });
+    if (!conv) {
       throw notFoundError();
     }
-    return rows[0];
+    return conv;
   }
 
-  async function listConversations(userId, { page = 1, pageSize = DEFAULT_PAGE_SIZE, baseUrl = '' } = {}) {
+  async function listConversations(
+    userId,
+    { page = 1, pageSize = DEFAULT_PAGE_SIZE, baseUrl = '' } = {}
+  ) {
     const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
-    const safeSize = Number.isInteger(pageSize) && pageSize >= 1 && pageSize <= 100 ? pageSize : DEFAULT_PAGE_SIZE;
+    const safeSize =
+      Number.isInteger(pageSize) && pageSize >= 1 && pageSize <= 100
+        ? pageSize
+        : DEFAULT_PAGE_SIZE;
     const offset = (safePage - 1) * safeSize;
+    const ownerId = Number(userId);
 
-    const [countRows] = await pool.query(
-      'SELECT COUNT(*) AS total FROM conversations_conversation WHERE user_id = ?',
-      [userId]
-    );
-    const total = Number(countRows[0]?.total || 0);
+    const conversations = await database.getCollection(COLLECTIONS.conversations);
+    const messages = await database.getCollection(COLLECTIONS.messages);
 
-    const [rows] = await pool.query(
-      `SELECT c.id, c.title, c.created_at, c.updated_at, COUNT(m.id) AS message_count
-         FROM conversations_conversation c
-         LEFT JOIN conversations_message m ON m.conversation_id = c.id
-        WHERE c.user_id = ?
-        GROUP BY c.id, c.title, c.created_at, c.updated_at
-        ORDER BY c.updated_at DESC, c.created_at DESC
-        LIMIT ? OFFSET ?`,
-      [userId, safeSize, offset]
-    );
+    const total = await conversations.countDocuments({ user_id: ownerId });
+    const docs = await conversations
+      .find({ user_id: ownerId })
+      .sort({ updated_at: -1, created_at: -1 })
+      .skip(offset)
+      .limit(safeSize)
+      .toArray();
 
-    const hasNext = offset + rows.length < total;
+    const convIds = docs.map((d) => d.id || d._id);
+    const countMap = new Map();
+    if (convIds.length > 0) {
+      const counts = await messages
+        .aggregate([
+          { $match: { conversation_id: { $in: convIds } } },
+          { $group: { _id: '$conversation_id', count: { $sum: 1 } } },
+        ])
+        .toArray();
+      for (const entry of counts) {
+        countMap.set(entry._id, entry.count);
+      }
+    }
+
+    const hasNext = offset + docs.length < total;
     const hasPrev = safePage > 1;
 
     return {
       count: total,
       next: hasNext && baseUrl ? `${baseUrl}?page=${safePage + 1}` : null,
       previous: hasPrev && baseUrl ? `${baseUrl}?page=${safePage - 1}` : null,
-      results: rows.map(serializeConversationSummary),
+      results: docs.map((d) =>
+        serializeConversationSummary(d, countMap.get(d.id || d._id) || 0)
+      ),
     };
   }
 
@@ -133,41 +149,39 @@ export function createConversationService({ pool, aiService }) {
     }
 
     const apiId = generateUuid();
-    const dbId = toDbUuid(apiId);
     const now = new Date();
-
-    await pool.query(
-      `INSERT INTO conversations_conversation (id, title, created_at, updated_at, user_id)
-       VALUES (?, ?, ?, ?, ?)`,
-      [dbId, cleanedTitle, now, now, userId]
-    );
-
-    return {
+    const convDoc = {
+      _id: apiId,
       id: apiId,
+      user_id: Number(userId),
       title: cleanedTitle,
-      created_at: formatIsoTimestamp(now),
-      updated_at: formatIsoTimestamp(now),
+      message_seq: 0,
+      created_at: now,
+      updated_at: now,
     };
+
+    const conversations = await database.getCollection(COLLECTIONS.conversations);
+    await conversations.insertOne(convDoc);
+
+    return serializeConversationBasic(convDoc);
   }
 
   async function getConversationDetail(userId, conversationId) {
-    const conv = await getOwnedConversationRowOr404(userId, conversationId);
-    const [messageRows] = await pool.query(
-      `SELECT id, conversation_id, sequence, role, content, provider, model_name, created_at
-         FROM conversations_message
-        WHERE conversation_id = ?
-        ORDER BY created_at ASC, sequence ASC, id ASC`,
-      [conv.id]
-    );
+    const conv = await getOwnedConversationOr404(userId, conversationId);
+    const messages = await database.getCollection(COLLECTIONS.messages);
+    const messageDocs = await messages
+      .find({ conversation_id: conv.id || conv._id })
+      .sort({ created_at: 1, sequence: 1, id: 1 })
+      .toArray();
 
     return {
       ...serializeConversationBasic(conv),
-      messages: messageRows.map(serializeMessage),
+      messages: messageDocs.map(serializeMessage),
     };
   }
 
   async function renameConversation(userId, conversationId, { title }) {
-    const conv = await getOwnedConversationRowOr404(userId, conversationId);
+    const conv = await getOwnedConversationOr404(userId, conversationId);
 
     if (typeof title !== 'string' || !title.trim()) {
       throw validationError({ title: ['This field may not be blank.'] });
@@ -180,13 +194,14 @@ export function createConversationService({ pool, aiService }) {
     }
 
     const now = new Date();
-    await pool.query(
-      'UPDATE conversations_conversation SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?',
-      [cleaned, now, conv.id, userId]
+    const conversations = await database.getCollection(COLLECTIONS.conversations);
+    await conversations.updateOne(
+      { _id: conv._id, user_id: Number(userId) },
+      { $set: { title: cleaned, updated_at: now } }
     );
 
     return {
-      id: toApiUuid(conv.id),
+      id: toApiUuid(conv.id || conv._id),
       title: cleaned,
       created_at: formatIsoTimestamp(conv.created_at),
       updated_at: formatIsoTimestamp(now),
@@ -194,45 +209,27 @@ export function createConversationService({ pool, aiService }) {
   }
 
   async function deleteConversation(userId, conversationId) {
-    const conv = await getOwnedConversationRowOr404(userId, conversationId);
-    // Explicitly delete messages before conversation in case FK cascade differs
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      await conn.query('DELETE FROM conversations_message WHERE conversation_id = ?', [
-        conv.id,
-      ]);
-      await conn.query(
-        'DELETE FROM conversations_conversation WHERE id = ? AND user_id = ?',
-        [conv.id, userId]
-      );
-      await conn.commit();
-    } catch (err) {
-      try {
-        await conn.rollback();
-      } catch {
-        // ignore
-      }
-      throw err;
-    } finally {
-      conn.release();
-    }
+    const conv = await getOwnedConversationOr404(userId, conversationId);
+    const convId = conv.id || conv._id;
+    const messages = await database.getCollection(COLLECTIONS.messages);
+    const conversations = await database.getCollection(COLLECTIONS.conversations);
+
+    await messages.deleteMany({ conversation_id: convId });
+    await conversations.deleteOne({ _id: convId, user_id: Number(userId) });
   }
 
   async function listMessages(userId, conversationId) {
-    const conv = await getOwnedConversationRowOr404(userId, conversationId);
-    const [rows] = await pool.query(
-      `SELECT id, conversation_id, sequence, role, content, provider, model_name, created_at
-         FROM conversations_message
-        WHERE conversation_id = ?
-        ORDER BY created_at ASC, sequence ASC, id ASC`,
-      [conv.id]
-    );
-    return rows.map(serializeMessage);
+    const conv = await getOwnedConversationOr404(userId, conversationId);
+    const messages = await database.getCollection(COLLECTIONS.messages);
+    const docs = await messages
+      .find({ conversation_id: conv.id || conv._id })
+      .sort({ created_at: 1, sequence: 1, id: 1 })
+      .toArray();
+    return docs.map(serializeMessage);
   }
 
-  async function appendMessageToOwnedRow(
-    convRow,
+  async function appendMessageToOwnedConversation(
+    convDoc,
     { role, content, provider = '', model_name = '' }
   ) {
     const cleanedContent = String(content || '').trim();
@@ -240,86 +237,60 @@ export function createConversationService({ pool, aiService }) {
       throw validationError({ content: ['This field may not be blank.'] });
     }
 
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    const convId = convDoc.id || convDoc._id;
+    const now = new Date();
+    const nextTitle =
+      role === 'user' && convDoc.title === DEFAULT_CONVERSATION_TITLE
+        ? deriveTitleFromText(cleanedContent)
+        : convDoc.title;
 
-      // Lock conversation row to guarantee strictly monotonic sequence numbers
-      await conn.query(
-        'SELECT id FROM conversations_conversation WHERE id = ? FOR UPDATE',
-        [convRow.id]
-      );
+    const conversations = await database.getCollection(COLLECTIONS.conversations);
+    const updateResult = await conversations.findOneAndUpdate(
+      { _id: convId, user_id: Number(convDoc.user_id) },
+      {
+        $inc: { message_seq: 1 },
+        $set: {
+          title: nextTitle,
+          updated_at: now,
+        },
+      },
+      { returnDocument: 'after' }
+    );
 
-      const [seqRows] = await conn.query(
-        'SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM conversations_message WHERE conversation_id = ?',
-        [convRow.id]
-      );
-      const nextSequence = Number(seqRows[0]?.max_seq || 0) + 1;
-
-      const msgApiId = generateUuid();
-      const msgDbId = toDbUuid(msgApiId);
-      const now = new Date();
-      const cleanedProvider = String(provider || '').trim().slice(0, 32);
-      const cleanedModel = String(model_name || '').trim().slice(0, 100);
-
-      await conn.query(
-        `INSERT INTO conversations_message
-           (id, role, content, provider, model_name, created_at, conversation_id, sequence)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          msgDbId,
-          role,
-          cleanedContent,
-          cleanedProvider,
-          cleanedModel,
-          now,
-          convRow.id,
-          nextSequence,
-        ]
-      );
-
-      let nextTitle = convRow.title;
-      if (role === 'user' && convRow.title === DEFAULT_CONVERSATION_TITLE) {
-        nextTitle = deriveTitleFromText(cleanedContent);
-        await conn.query(
-          'UPDATE conversations_conversation SET title = ?, updated_at = ? WHERE id = ?',
-          [nextTitle, now, convRow.id]
-        );
-      } else {
-        await conn.query(
-          'UPDATE conversations_conversation SET updated_at = ? WHERE id = ?',
-          [now, convRow.id]
-        );
-      }
-
-      await conn.commit();
-
-      convRow.title = nextTitle;
-      convRow.updated_at = now;
-
-      return {
-        id: msgApiId,
-        conversation_id: toApiUuid(convRow.id),
-        role,
-        content: cleanedContent,
-        provider: cleanedProvider,
-        model_name: cleanedModel,
-        created_at: formatIsoTimestamp(now),
-      };
-    } catch (err) {
-      try {
-        await conn.rollback();
-      } catch {
-        // ignore
-      }
-      throw err;
-    } finally {
-      conn.release();
+    const updatedConv = updateResult?.value ?? updateResult;
+    if (!updatedConv) {
+      throw notFoundError();
     }
+
+    const nextSequence = Number(updatedConv.message_seq);
+    const msgApiId = generateUuid();
+    const cleanedProvider = String(provider || '').trim().slice(0, 32);
+    const cleanedModel = String(model_name || '').trim().slice(0, 100);
+
+    const messageDoc = {
+      _id: msgApiId,
+      id: msgApiId,
+      conversation_id: convId,
+      sequence: nextSequence,
+      role,
+      content: cleanedContent,
+      provider: cleanedProvider,
+      model_name: cleanedModel,
+      created_at: now,
+    };
+
+    const messages = await database.getCollection(COLLECTIONS.messages);
+    await messages.insertOne(messageDoc);
+
+    convDoc.title = nextTitle;
+    convDoc.updated_at = now;
+    convDoc.message_seq = nextSequence;
+
+    return serializeMessage(messageDoc);
   }
 
   async function createMessage(userId, conversationId, payload) {
-    const conv = await getOwnedConversationRowOr404(userId, conversationId);
+    const conv = await getOwnedConversationOr404(userId, conversationId);
     const errors = {};
 
     const role = typeof payload?.role === 'string' ? payload.role.trim().toLowerCase() : '';
@@ -338,7 +309,7 @@ export function createConversationService({ pool, aiService }) {
       throw validationError(errors);
     }
 
-    return appendMessageToOwnedRow(conv, {
+    return appendMessageToOwnedConversation(conv, {
       role,
       content,
       provider: payload?.provider || '',
@@ -372,32 +343,32 @@ export function createConversationService({ pool, aiService }) {
       throw validationError(errors);
     }
 
-    let convRow;
+    let convDoc;
     if (conversationId) {
-      convRow = await getOwnedConversationRowOr404(userId, conversationId);
+      convDoc = await getOwnedConversationOr404(userId, conversationId);
     } else {
       const created = await createConversation(userId, {
         title: deriveTitleFromText(cleanedPrompt),
       });
-      convRow = {
-        id: toDbUuid(created.id),
-        user_id: userId,
+      convDoc = {
+        _id: created.id,
+        id: created.id,
+        user_id: Number(userId),
         title: created.title,
+        message_seq: 0,
         created_at: new Date(created.created_at),
         updated_at: new Date(created.updated_at),
       };
     }
 
-    const [priorRows] = await pool.query(
-      `SELECT role, content
-         FROM conversations_message
-        WHERE conversation_id = ?
-        ORDER BY created_at ASC, sequence ASC, id ASC`,
-      [convRow.id]
-    );
-    const history = priorRows.map((r) => ({ role: r.role, content: r.content }));
+    const messages = await database.getCollection(COLLECTIONS.messages);
+    const priorDocs = await messages
+      .find({ conversation_id: convDoc.id || convDoc._id })
+      .sort({ created_at: 1, sequence: 1, id: 1 })
+      .toArray();
+    const history = priorDocs.map((m) => ({ role: m.role, content: m.content }));
 
-    const userMessage = await appendMessageToOwnedRow(convRow, {
+    const userMessage = await appendMessageToOwnedConversation(convDoc, {
       role: 'user',
       content: cleanedPrompt,
     });
@@ -407,7 +378,7 @@ export function createConversationService({ pool, aiService }) {
       systemInstruction: systemInstruction ? systemInstruction.trim() : null,
     });
 
-    const assistantMessage = await appendMessageToOwnedRow(convRow, {
+    const assistantMessage = await appendMessageToOwnedConversation(convDoc, {
       role: 'assistant',
       content: aiResult.text,
       provider: aiResult.provider,
@@ -415,7 +386,7 @@ export function createConversationService({ pool, aiService }) {
     });
 
     return {
-      conversation: serializeConversationBasic(convRow),
+      conversation: serializeConversationBasic(convDoc),
       user_message: userMessage,
       assistant_message: assistantMessage,
     };

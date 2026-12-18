@@ -1,13 +1,14 @@
 /**
- * Express application factory for ZIVORA Node.js backend.
+ * Express application factory for ZIVORA Node.js backend (MongoDB + JWT + Gemini).
  *
- * Accepts optional dependency overrides (`pool`, `aiService`, `checkHealth`)
- * so unit and contract tests can run deterministically without mutating global state.
+ * Accepts optional dependency overrides (`database`, `aiService`, `checkHealth`)
+ * so unit and contract tests can run deterministically against an in-memory mock
+ * or isolated test database without mutating production data.
  */
 
 import express from 'express';
 import helmet from 'helmet';
-import { checkDatabaseHealth, createDatabasePool } from './config/database.js';
+import { checkDatabaseHealth, createMongoDatabase } from './config/database.js';
 import { createAccountController } from './controllers/accountController.js';
 import { createAiController } from './controllers/aiController.js';
 import { createConversationController } from './controllers/conversationController.js';
@@ -27,19 +28,19 @@ import { createJwtService } from './services/jwtService.js';
 
 export function createApp({
   config,
-  pool = null,
+  database = null,
   aiService = null,
   checkHealth = null,
 }) {
-  const dbPool = pool || createDatabasePool(config.database);
+  const dbHandle = database || createMongoDatabase(config.database);
   const resolvedAiService = aiService || new AIService({ aiConfig: config.ai });
   const resolvedCheckHealth =
-    checkHealth || (() => checkDatabaseHealth(dbPool));
+    checkHealth || (() => checkDatabaseHealth(dbHandle));
 
-  const jwtService = createJwtService({ config, pool: dbPool });
-  const accountService = createAccountService({ pool: dbPool, jwtService });
+  const jwtService = createJwtService({ config, database: dbHandle });
+  const accountService = createAccountService({ database: dbHandle, jwtService });
   const conversationService = createConversationService({
-    pool: dbPool,
+    database: dbHandle,
     aiService: resolvedAiService,
   });
 
@@ -89,5 +90,5 @@ export function createApp({
   app.use(notFoundMiddleware);
   app.use(errorHandlerMiddleware);
 
-  return { app, pool: dbPool };
+  return { app, database: dbHandle };
 }

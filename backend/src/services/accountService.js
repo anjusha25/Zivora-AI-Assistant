@@ -1,8 +1,9 @@
 /**
- * Account management service operating directly against Django's `auth_user` table
- * in MySQL 8.0 CE with full Django PBKDF2 password hash compatibility.
+ * Account management service backed by MongoDB (`users` and `counters` collections)
+ * with full PBKDF2-SHA256/SHA1 password hash compatibility.
  */
 
+import { COLLECTIONS } from '../config/database.js';
 import {
   hashPassword,
   validatePasswordStrength,
@@ -16,28 +17,45 @@ import {
   validationError,
 } from '../utils/validation.js';
 
-export function serializeUserProfile(row) {
+export function serializeUserProfile(doc) {
   return {
-    id: row.id,
-    username: row.username,
-    email: row.email || '',
-    first_name: row.first_name || '',
-    last_name: row.last_name || '',
-    date_joined: formatIsoTimestamp(row.date_joined),
-    last_login: formatIsoTimestamp(row.last_login),
+    id: doc.id,
+    username: doc.username,
+    email: doc.email || '',
+    first_name: doc.first_name || '',
+    last_name: doc.last_name || '',
+    date_joined: formatIsoTimestamp(doc.date_joined),
+    last_login: formatIsoTimestamp(doc.last_login),
   };
 }
 
-export function createAccountService({ pool, jwtService }) {
-  async function getActiveUserById(userId, conn = pool) {
-    const [rows] = await conn.query(
-      `SELECT id, username, email, first_name, last_name, date_joined, last_login, is_active
-         FROM auth_user
-        WHERE id = ? AND is_active = 1
-        LIMIT 1`,
-      [userId]
+function normalizeUserId(userId) {
+  const numeric = Number(userId);
+  if (!Number.isInteger(numeric) || numeric <= 0) {
+    return null;
+  }
+  return numeric;
+}
+
+export function createAccountService({ database, jwtService }) {
+  async function getNextUserId() {
+    const counters = await database.getCollection(COLLECTIONS.counters);
+    const result = await counters.findOneAndUpdate(
+      { _id: 'users' },
+      { $inc: { seq: 1 } },
+      { upsert: true, returnDocument: 'after' }
     );
-    return rows[0] || null;
+    const doc = result?.value ?? result;
+    return Number(doc.seq);
+  }
+
+  async function getActiveUserById(userId) {
+    const id = normalizeUserId(userId);
+    if (id === null) {
+      return null;
+    }
+    const users = await database.getCollection(COLLECTIONS.users);
+    return users.findOne({ id, is_active: true });
   }
 
   async function register({
@@ -100,22 +118,23 @@ export function createAccountService({ pool, jwtService }) {
       throw validationError(errors);
     }
 
-    // Check uniqueness for username and case-insensitive email
-    const [existingUsername] = await pool.query(
-      'SELECT id FROM auth_user WHERE username = ? LIMIT 1',
-      [cleanedUsername]
+    const users = await database.getCollection(COLLECTIONS.users);
+
+    const existingUsername = await users.findOne(
+      { username: cleanedUsername },
+      { projection: { _id: 1 } }
     );
-    if (existingUsername.length > 0) {
+    if (existingUsername) {
       throw validationError({
         username: ['A user with that username already exists.'],
       });
     }
 
-    const [existingEmail] = await pool.query(
-      'SELECT id FROM auth_user WHERE LOWER(email) = ? LIMIT 1',
-      [cleanedEmail]
+    const existingEmail = await users.findOne(
+      { email_lower: cleanedEmail },
+      { projection: { _id: 1 } }
     );
-    if (existingEmail.length > 0) {
+    if (existingEmail) {
       throw validationError({
         email: ['A user with this email already exists.'],
       });
@@ -123,17 +142,45 @@ export function createAccountService({ pool, jwtService }) {
 
     const encodedPassword = await hashPassword(password);
     const now = new Date();
+    const id = await getNextUserId();
 
-    const [result] = await pool.query(
-      `INSERT INTO auth_user
-         (password, last_login, is_superuser, username, first_name, last_name, email, is_staff, is_active, date_joined)
-       VALUES (?, NULL, 0, ?, ?, ?, ?, 0, 1, ?)`,
-      [encodedPassword, cleanedUsername, cleanedFirst, cleanedLast, cleanedEmail, now]
-    );
+    const userDoc = {
+      _id: id,
+      id,
+      username: cleanedUsername,
+      email: cleanedEmail,
+      email_lower: cleanedEmail,
+      first_name: cleanedFirst,
+      last_name: cleanedLast,
+      password: encodedPassword,
+      is_active: true,
+      is_staff: false,
+      is_superuser: false,
+      date_joined: now,
+      last_login: null,
+    };
 
-    const createdUser = await getActiveUserById(result.insertId);
+    try {
+      await users.insertOne(userDoc);
+    } catch (err) {
+      if (err?.code === 11000) {
+        const keyPattern = err.keyPattern || {};
+        if (keyPattern.username || String(err.message || '').includes('username')) {
+          throw validationError({
+            username: ['A user with that username already exists.'],
+          });
+        }
+        if (keyPattern.email_lower || String(err.message || '').includes('email')) {
+          throw validationError({
+            email: ['A user with this email already exists.'],
+          });
+        }
+      }
+      throw err;
+    }
+
     return {
-      user: serializeUserProfile(createdUser),
+      user: serializeUserProfile(userDoc),
     };
   }
 
@@ -150,15 +197,9 @@ export function createAccountService({ pool, jwtService }) {
       throw validationError(errors);
     }
 
-    const [rows] = await pool.query(
-      `SELECT id, username, email, first_name, last_name, password, date_joined, last_login, is_active
-         FROM auth_user
-        WHERE username = ?
-        LIMIT 1`,
-      [cleanedUsername]
-    );
+    const users = await database.getCollection(COLLECTIONS.users);
+    const user = await users.findOne({ username: cleanedUsername });
 
-    const user = rows[0];
     if (!user || !user.is_active) {
       throw authError('No active account found with the given credentials.');
     }
@@ -169,10 +210,7 @@ export function createAccountService({ pool, jwtService }) {
     }
 
     const now = new Date();
-    await pool.query('UPDATE auth_user SET last_login = ? WHERE id = ?', [
-      now,
-      user.id,
-    ]);
+    await users.updateOne({ id: user.id }, { $set: { last_login: now } });
     user.last_login = now;
 
     const tokens = await jwtService.issueTokenPair(user.id);
@@ -184,6 +222,7 @@ export function createAccountService({ pool, jwtService }) {
   }
 
   async function updateProfile(userId, { first_name, last_name }) {
+    const id = normalizeUserId(userId);
     const errors = {};
     const updates = {};
 
@@ -217,12 +256,9 @@ export function createAccountService({ pool, jwtService }) {
       throw validationError(errors);
     }
 
-    const fields = Object.keys(updates);
-    if (fields.length > 0) {
-      const setClause = fields.map((f) => `${f} = ?`).join(', ');
-      const values = fields.map((f) => updates[f]);
-      values.push(userId);
-      await pool.query(`UPDATE auth_user SET ${setClause} WHERE id = ?`, values);
+    if (id !== null && Object.keys(updates).length > 0) {
+      const users = await database.getCollection(COLLECTIONS.users);
+      await users.updateOne({ id }, { $set: updates });
     }
 
     const freshUser = await getActiveUserById(userId);

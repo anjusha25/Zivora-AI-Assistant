@@ -1,6 +1,7 @@
 /**
- * UUID conversion helpers maintaining 100% compatibility between standard
- * hyphenated API UUIDs and Django's MySQL CHAR(32) UUID storage format.
+ * UUID generation and normalization helpers ensuring canonical RFC 4122
+ * hyphenated UUIDs in API responses and MongoDB documents while also accepting
+ * legacy 32-character hex UUID strings.
  */
 
 import crypto from 'node:crypto';
@@ -22,28 +23,26 @@ export function isValidUuid(value) {
 }
 
 /**
- * Normalize a hyphenated or 32-char UUID into Django's MySQL CHAR(32) lowercase hex.
+ * Normalize a hyphenated or 32-char hex UUID into canonical RFC 4122 lowercase format.
+ * Returns null if the input is not a valid UUID.
  */
-export function toDbUuid(value) {
+export function normalizeUuid(value) {
   if (!isValidUuid(value)) {
     return null;
   }
-  return value.trim().replace(/-/g, '').toLowerCase();
+  const compact = value.trim().replace(/-/g, '').toLowerCase();
+  return `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(
+    12,
+    16
+  )}-${compact.slice(16, 20)}-${compact.slice(20)}`;
 }
 
 /**
- * Format a MySQL CHAR(32) (or already hyphenated) UUID into canonical RFC 4122 format.
+ * Alias for canonical RFC 4122 formatting of stored or migrated UUID strings.
  */
 export function toApiUuid(value) {
   if (!value || typeof value !== 'string') {
     return null;
   }
-  const compact = value.trim().replace(/-/g, '').toLowerCase();
-  if (!COMPACT_UUID_RE.test(compact)) {
-    return value;
-  }
-  return `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(
-    12,
-    16
-  )}-${compact.slice(16, 20)}-${compact.slice(20)}`;
+  return normalizeUuid(value) || value;
 }

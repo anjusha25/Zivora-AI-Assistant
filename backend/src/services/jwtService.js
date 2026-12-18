@@ -1,18 +1,18 @@
 /**
- * SimpleJWT-compatible JWT issuance, verification, refresh rotation, and
- * MySQL token blacklisting (`token_blacklist_outstandingtoken` &
- * `token_blacklist_blacklistedtoken`).
+ * SimpleJWT-compatible HS256 JWT issuance, verification, atomic refresh rotation,
+ * and MongoDB token blacklisting (`outstanding_tokens` & `blacklisted_tokens`).
  */
 
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
+import { COLLECTIONS } from '../config/database.js';
 import { authError, validationError } from '../utils/validation.js';
 
 function createJti() {
   return crypto.randomUUID().replace(/-/g, '');
 }
 
-export function createJwtService({ config, pool }) {
+export function createJwtService({ config, database }) {
   const secret = config.jwt.secret;
   const accessLifetimeSeconds = config.jwt.accessLifetimeMinutes * 60;
   const refreshLifetimeSeconds = config.jwt.refreshLifetimeDays * 86_400;
@@ -55,42 +55,50 @@ export function createJwtService({ config, pool }) {
     };
   }
 
-  async function recordOutstandingToken({ userId, jti, token, createdAt, expiresAt }, conn = pool) {
-    await conn.query(
-      `INSERT INTO token_blacklist_outstandingtoken (token, created_at, expires_at, user_id, jti)
-       VALUES (?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE token = VALUES(token)`,
-      [token, createdAt, expiresAt, userId, jti]
+  async function recordOutstandingToken({ userId, jti, token, createdAt, expiresAt }) {
+    const outstanding = await database.getCollection(COLLECTIONS.outstandingTokens);
+    await outstanding.updateOne(
+      { jti },
+      {
+        $set: {
+          jti,
+          user_id: userId ?? null,
+          token,
+          created_at: createdAt,
+          expires_at: expiresAt,
+        },
+      },
+      { upsert: true }
     );
   }
 
-  async function isBlacklisted(jti, conn = pool) {
-    const [rows] = await conn.query(
-      `SELECT bt.id
-         FROM token_blacklist_blacklistedtoken bt
-         INNER JOIN token_blacklist_outstandingtoken ot ON ot.id = bt.token_id
-        WHERE ot.jti = ?
-        LIMIT 1`,
-      [jti]
-    );
-    return rows.length > 0;
+  async function isBlacklisted(jti) {
+    const blacklisted = await database.getCollection(COLLECTIONS.blacklistedTokens);
+    const found = await blacklisted.findOne({ jti }, { projection: { _id: 1 } });
+    return Boolean(found);
   }
 
-  async function markBlacklisted({ userId, jti, token, createdAt, expiresAt }, conn = pool) {
-    await recordOutstandingToken({ userId, jti, token, createdAt, expiresAt }, conn);
-    const [rows] = await conn.query(
-      'SELECT id FROM token_blacklist_outstandingtoken WHERE jti = ? LIMIT 1',
-      [jti]
-    );
-    if (rows.length === 0) {
-      return;
+  /**
+   * Atomically claim a refresh token `jti` in `blacklisted_tokens`.
+   * Returns false if the `jti` was already blacklisted (duplicate key 11000).
+   */
+  async function claimBlacklistAtomic({ userId, jti, token, createdAt, expiresAt }) {
+    await recordOutstandingToken({ userId, jti, token, createdAt, expiresAt });
+    const blacklisted = await database.getCollection(COLLECTIONS.blacklistedTokens);
+    try {
+      await blacklisted.insertOne({
+        jti,
+        user_id: userId ?? null,
+        blacklisted_at: new Date(),
+        expires_at: expiresAt,
+      });
+      return true;
+    } catch (err) {
+      if (err?.code === 11000) {
+        return false;
+      }
+      throw err;
     }
-    const outstandingId = rows[0].id;
-    await conn.query(
-      `INSERT IGNORE INTO token_blacklist_blacklistedtoken (blacklisted_at, token_id)
-       VALUES (?, ?)`,
-      [new Date(), outstandingId]
-    );
   }
 
   function verifyRawJwt(token) {
@@ -119,19 +127,16 @@ export function createJwtService({ config, pool }) {
     return payload;
   }
 
-  async function issueTokenPair(userId, conn = pool) {
+  async function issueTokenPair(userId) {
     const access = signAccessToken(userId);
     const refreshObj = signRefreshToken(userId);
-    await recordOutstandingToken(
-      {
-        userId,
-        jti: refreshObj.jti,
-        token: refreshObj.token,
-        createdAt: refreshObj.createdAt,
-        expiresAt: refreshObj.expiresAt,
-      },
-      conn
-    );
+    await recordOutstandingToken({
+      userId,
+      jti: refreshObj.jti,
+      token: refreshObj.token,
+      createdAt: refreshObj.createdAt,
+      expiresAt: refreshObj.expiresAt,
+    });
     return {
       access,
       refresh: refreshObj.token,
@@ -144,45 +149,24 @@ export function createJwtService({ config, pool }) {
       throw authError('Token has wrong type.');
     }
 
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      if (await isBlacklisted(payload.jti, conn)) {
-        await conn.rollback();
-        throw authError('Token is blacklisted.');
-      }
-
-      const user = await accountService.getActiveUserById(payload.user_id, conn);
-      if (!user) {
-        await conn.rollback();
-        throw authError('User not found or inactive.');
-      }
-
-      await markBlacklisted(
-        {
-          userId: payload.user_id,
-          jti: payload.jti,
-          token: refreshToken,
-          createdAt: payload.iat ? new Date(payload.iat * 1000) : new Date(),
-          expiresAt: new Date(payload.exp * 1000),
-        },
-        conn
-      );
-
-      const pair = await issueTokenPair(user.id, conn);
-      await conn.commit();
-      return pair;
-    } catch (err) {
-      try {
-        await conn.rollback();
-      } catch {
-        // Ignore rollback error if transaction already ended
-      }
-      throw err;
-    } finally {
-      conn.release();
+    const user = await accountService.getActiveUserById(payload.user_id);
+    if (!user) {
+      throw authError('User not found or inactive.');
     }
+
+    const claimed = await claimBlacklistAtomic({
+      userId: payload.user_id,
+      jti: payload.jti,
+      token: refreshToken,
+      createdAt: payload.iat ? new Date(payload.iat * 1000) : new Date(),
+      expiresAt: new Date(payload.exp * 1000),
+    });
+
+    if (!claimed) {
+      throw authError('Token is blacklisted.');
+    }
+
+    return issueTokenPair(user.id);
   }
 
   async function blacklistRefreshToken(refreshToken) {
@@ -197,17 +181,17 @@ export function createJwtService({ config, pool }) {
       throw validationError({ refresh: ['Invalid or expired refresh token.'] });
     }
 
-    if (await isBlacklisted(payload.jti)) {
-      throw validationError({ refresh: ['Invalid or expired refresh token.'] });
-    }
-
-    await markBlacklisted({
+    const claimed = await claimBlacklistAtomic({
       userId: payload.user_id || null,
       jti: payload.jti,
       token: refreshToken,
       createdAt: payload.iat ? new Date(payload.iat * 1000) : new Date(),
       expiresAt: new Date(payload.exp * 1000),
     });
+
+    if (!claimed) {
+      throw validationError({ refresh: ['Invalid or expired refresh token.'] });
+    }
   }
 
   return {

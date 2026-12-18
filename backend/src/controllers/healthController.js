@@ -1,5 +1,5 @@
 /**
- * Health check controller validating live MySQL connectivity and timezone.
+ * Health check controller validating live MongoDB connectivity and timezone.
  */
 
 export function createHealthController({ checkHealth, timeZone }) {
@@ -11,7 +11,7 @@ export function createHealthController({ checkHealth, timeZone }) {
           status: 'ok',
           database: {
             status: 'connected',
-            engine: db.engine || 'mysql',
+            engine: db.engine || 'mongodb',
             version: db.version || null,
           },
           timezone: timeZone,
@@ -21,7 +21,7 @@ export function createHealthController({ checkHealth, timeZone }) {
           status: 'error',
           database: {
             status: 'unavailable',
-            engine: 'mysql',
+            engine: 'mongodb',
           },
           timezone: timeZone,
         });
